@@ -11,6 +11,9 @@ from pathlib import Path
 
 import yaml
 
+import uvicorn
+
+from engine.dashboard.app import create_app
 from engine.engine import InterfaceEngine
 from engine.mllp import start_listener
 
@@ -29,9 +32,17 @@ async def run() -> None:
     engine.start()
     inbound = config["inbound"]
     server = await start_listener(engine.handle_message, inbound["host"], inbound["port"])
+
+    # The dashboard runs in the same process and event loop as the listener,
+    # reading the same message store.
+    dash = config.get("dashboard", {})
+    web = uvicorn.Server(uvicorn.Config(
+        create_app(engine, config), host=dash.get("host", "127.0.0.1"),
+        port=dash.get("port", 8080), log_level="warning"))
+    log.info("Dashboard on http://%s:%s", dash.get("host", "127.0.0.1"), dash.get("port", 8080))
     try:
         async with server:
-            await server.serve_forever()
+            await asyncio.gather(server.serve_forever(), web.serve())
     finally:
         engine.stop()
 

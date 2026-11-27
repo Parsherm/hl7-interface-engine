@@ -34,3 +34,7 @@ delivery:
 
 store:
   path: data/engine.db
+
+dashboard:
+  host: 127.0.0.1
+  port: 8080
