@@ -16,8 +16,10 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from pathlib import Path
 
 from engine.ack import build_ack
+from engine.filters import FilterError, TclFilter
 from engine.outbound import build_destinations, send_with_retries
 from engine.parser import HL7ParseError, HL7ValidationError, parse_message, validate
 from engine.router import Router, RoutingError
@@ -26,16 +28,22 @@ from engine.transforms import TRANSFORMS, TransformError
 
 log = logging.getLogger("engine")
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 _STOP = object()
 
 
 class InterfaceEngine:
     def __init__(self, config: dict, store: MessageStore | None = None,
-                 destinations: dict | None = None) -> None:
+                 destinations: dict | None = None, filters: list | None = None) -> None:
         self.store = store or MessageStore(config.get("store", {}).get("path", ":memory:"))
         self.destinations = destinations or build_destinations(config["outbound"])
         self.retry_delays = config.get("delivery", {}).get("retry_delays", [1, 2, 4])
         self.router = Router(config["routes"], set(self.destinations), set(TRANSFORMS))
+        # Tcl filters run on every valid message before routing (paths from routes.yaml
+        # are relative to the project folder).
+        self.filters = filters if filters is not None else [
+            TclFilter(PROJECT_ROOT / path) for path in config.get("filters", [])]
         self._queue: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
 
@@ -53,9 +61,15 @@ class InterfaceEngine:
                     sending_app=msg.get("MSH-3"), message_type=msg.message_type)
         try:
             validate(msg)
+            for tcl_filter in self.filters:
+                if tcl_filter(raw) == "KILL":
+                    reason = f"Dropped by filter {tcl_filter.name}"
+                    self.store.add_message(**info, status="filtered", reason=reason)
+                    log.info("Filtered %s: %s", msg.control_id, reason)
+                    return build_ack("AA", msg)     # the sender did nothing wrong
             route = self.router.route(msg)
             resources = TRANSFORMS[route.transform](msg)
-        except (HL7ValidationError, RoutingError, TransformError) as exc:
+        except (HL7ValidationError, FilterError, RoutingError, TransformError) as exc:
             self.store.add_message(**info, status="rejected", reason=str(exc))
             log.warning("Rejected (AE) %s: %s", msg.control_id, exc)
             return build_ack("AE", msg, reason=str(exc))

@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS messages (
     control_id    TEXT,
     sending_app   TEXT,
     message_type  TEXT,
-    status        TEXT NOT NULL,   -- queued | delivered | failed | rejected | duplicate
+    status        TEXT NOT NULL,   -- queued | delivered | failed | rejected | duplicate | filtered
     reason        TEXT,
     raw           TEXT NOT NULL,
     fhir          TEXT             -- JSON list of FHIR resources

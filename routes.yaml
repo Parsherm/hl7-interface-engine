@@ -18,6 +18,11 @@ outbound:
     type: rest
     base_url: http://localhost:8081/fhir
 
+# Tcl filters run on every valid message before routing.
+# Each defines `proc filter_message {msg}` returning CONTINUE or KILL.
+filters:
+  - filters/drop_test_patients.tcl
+
 routes:
   ADT^A01:
     transform: adt_to_patient

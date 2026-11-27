@@ -178,7 +178,7 @@ async function refresh() {
     document.getElementById("inbound").innerHTML = threadHTML(stats.inbound, true);
     document.getElementById("outbound").innerHTML = stats.outbound.map((t) => threadHTML(t, false)).join("");
 
-    const order = ["delivered", "queued", "failed", "rejected", "duplicate"];
+    const order = ["delivered", "queued", "failed", "rejected", "duplicate", "filtered"];
     document.getElementById("counts").innerHTML = order.map((s) => {
       const n = stats.counts[s] || 0;
       return `<div class="${n ? s : ""}"><b>${n}</b><span>${s}</span></div>`;   // red only when > 0
