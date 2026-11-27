@@ -1,0 +1,30 @@
+# Interface engine configuration.
+# Mirrors how engines like Cloverleaf are configured: one inbound thread,
+# a set of outbound threads, and routes that map message types to threads.
+
+inbound:
+  name: ehr_adt_lab_in
+  host: 0.0.0.0
+  port: 2575            # 2575 is the IANA-registered port for HL7 over MLLP
+
+outbound:
+  fhir_files:
+    type: file
+    directory: fhir_out
+  mock_ehr_api:
+    type: rest
+    url: http://localhost:8081/fhir/Patient
+  mock_lab_api:
+    type: rest
+    url: http://localhost:8081/fhir/Observation
+
+routes:
+  ADT^A01:
+    transform: adt_to_patient
+    destinations: [fhir_files, mock_ehr_api]
+  ADT^A08:
+    transform: adt_to_patient
+    destinations: [fhir_files, mock_ehr_api]
+  ORU^R01:
+    transform: oru_to_observation
+    destinations: [fhir_files, mock_lab_api]
