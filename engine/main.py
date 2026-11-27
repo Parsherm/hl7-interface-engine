@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 
 import yaml
@@ -17,7 +18,9 @@ from engine.dashboard.app import create_app
 from engine.engine import InterfaceEngine
 from engine.mllp import start_listener
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "routes.yaml"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Docker points this at docker/routes.yaml; locally the default is used.
+CONFIG_PATH = PROJECT_ROOT / os.environ.get("HL7_ENGINE_CONFIG", "routes.yaml")
 log = logging.getLogger("engine")
 
 
