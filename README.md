@@ -10,11 +10,18 @@ destinations, with a monitoring dashboard for troubleshooting.
 ## Status
 
 - [x] HL7v2 parser and validation (`engine/parser.py`)
-- [ ] MLLP listener with ACK/NACK
+- [x] MLLP listener with ACK/NACK (`engine/mllp.py`, `engine/ack.py`)
 - [ ] Routing and FHIR transforms
 - [ ] Outbound delivery and error queue
 - [ ] Monitoring dashboard
 - [ ] Docker
+
+## Try it
+
+```bash
+python -m engine.main                 # terminal 1: start the engine on port 2575
+python tools/send_messages.py         # terminal 2: send the sample messages
+```
 
 ## Run the tests
 
