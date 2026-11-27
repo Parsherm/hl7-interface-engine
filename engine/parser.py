@@ -142,6 +142,17 @@ def unescape(value: str, enc: EncodingChars) -> str:
     return value
 
 
+def escape(value: str, enc: EncodingChars) -> str:
+    """The reverse of unescape: make text safe to place inside a field."""
+    e = enc.escape
+    value = value.replace(e, f"{e}E{e}")          # escape char first
+    value = value.replace(enc.field, f"{e}F{e}")
+    value = value.replace(enc.component, f"{e}S{e}")
+    value = value.replace(enc.subcomponent, f"{e}T{e}")
+    value = value.replace(enc.repetition, f"{e}R{e}")
+    return value
+
+
 def parse_message(raw: str) -> HL7Message:
     """Parse HL7v2 text into an HL7Message.
 
