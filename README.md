@@ -11,17 +11,20 @@ destinations, with a monitoring dashboard for troubleshooting.
 
 - [x] HL7v2 parser and validation (`engine/parser.py`)
 - [x] MLLP listener with ACK/NACK (`engine/mllp.py`, `engine/ack.py`)
-- [ ] Routing and FHIR transforms
-- [ ] Outbound delivery and error queue
+- [x] Routing and FHIR transforms (`engine/router.py`, `engine/transforms/`)
+- [x] Outbound delivery with retries, message store and error queue (`engine/outbound.py`, `engine/store.py`)
 - [ ] Monitoring dashboard
 - [ ] Docker
 
 ## Try it
 
 ```bash
-python -m engine.main                 # terminal 1: start the engine on port 2575
-python tools/send_messages.py         # terminal 2: send the sample messages
+python tools/mock_receiver.py         # terminal 1: stand-in FHIR server on port 8081
+python -m engine.main                 # terminal 2: start the engine on port 2575
+python tools/send_messages.py         # terminal 3: send the sample messages
 ```
+
+FHIR output appears in `fhir_out/` and at http://localhost:8081/fhir.
 
 ## Run the tests
 
