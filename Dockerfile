@@ -6,6 +6,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends tcl \
     && rm -rf /var/lib/apt/lists/*
 
+# Show print() and log output immediately in `docker compose logs`.
+ENV PYTHONUNBUFFERED=1
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
