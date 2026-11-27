@@ -1,18 +1,11 @@
 """Tests for MLLP framing, ACK building, and the listener end to end."""
 
 import asyncio
-from pathlib import Path
 
 from engine.ack import build_ack
-from engine.main import handle_message
 from engine.mllp import END_BLOCK, START_BLOCK, MLLPBuffer, frame, start_listener
 from engine.parser import parse_message
-
-SAMPLES = Path(__file__).resolve().parent.parent / "samples"
-
-
-def load(name):
-    return (SAMPLES / name).read_text()
+from tests.conftest import load
 
 
 # --- MLLP framing ---------------------------------------------------------
@@ -54,9 +47,9 @@ def test_reason_with_delimiters_is_escaped():
     assert parse_message(ack_text).get("MSA-3") == "bad | value ^ here"
 
 
-def test_handle_message_codes():
+def test_handle_message_codes(engine):
     def code(text):
-        return parse_message(handle_message(text)).get("MSA-1")
+        return parse_message(engine.handle_message(text)).get("MSA-1")
     assert code(load("ADT_A01.hl7")) == "AA"
     assert code(load("bad_missing_mrn.hl7")) == "AE"
     assert code("garbage that is not HL7") == "AR"
@@ -64,9 +57,9 @@ def test_handle_message_codes():
 
 # --- End to end over a real TCP socket --------------------------------------
 
-def test_listener_end_to_end():
+def test_listener_end_to_end(engine):
     async def scenario():
-        server = await start_listener(handle_message, "127.0.0.1", 0)  # port 0 = any free port
+        server = await start_listener(engine.handle_message, "127.0.0.1", 0)  # port 0 = any free port
         port = server.sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         results = []
