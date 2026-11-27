@@ -151,3 +151,31 @@ class MessageStore:
             rows = self._db.execute(
                 "SELECT status, COUNT(*) AS n FROM messages GROUP BY status").fetchall()
         return {r["status"]: r["n"] for r in rows}
+
+    def destination_stats(self) -> dict[str, dict]:
+        """Per destination: delivered/failed counts and the latest attempt's result.
+
+        The latest result is how the dashboard decides if a thread is up or down.
+        """
+        with self._lock:
+            counts = self._db.execute(
+                "SELECT destination, status, COUNT(*) AS n FROM deliveries"
+                " GROUP BY destination, status").fetchall()
+            # Latest finished attempt per destination, by time updated (a resend
+            # updates an old row, so the highest id is not always the newest).
+            latest = self._db.execute(
+                "SELECT d.destination, d.status, d.last_error, d.updated_at"
+                " FROM deliveries d WHERE d.status != 'pending' AND NOT EXISTS ("
+                "   SELECT 1 FROM deliveries e WHERE e.destination = d.destination"
+                "   AND e.status != 'pending' AND (e.updated_at > d.updated_at"
+                "   OR (e.updated_at = d.updated_at AND e.id > d.id)))").fetchall()
+        stats: dict[str, dict] = {}
+        for r in counts:
+            stats.setdefault(r["destination"], {})[r["status"]] = r["n"]
+        for r in latest:
+            entry = stats.setdefault(r["destination"], {})
+            entry["last_status"] = r["status"]
+            entry["last_error"] = r["last_error"]
+            entry["last_at"] = r["updated_at"]
+        return stats
+
