@@ -1,0 +1,153 @@
+"""SQLite message store and error queue.
+
+Every message that arrives is recorded, accepted or not. That record is what
+lets you answer "did we get it, and where did it go?", which is most of
+production support. The error queue is not a separate place: it is every
+message whose status is 'rejected' or 'failed'.
+
+Tables
+  messages    one row per inbound message
+  deliveries  one row per (message, destination) pair
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at   TEXT NOT NULL,
+    control_id    TEXT,
+    sending_app   TEXT,
+    message_type  TEXT,
+    status        TEXT NOT NULL,   -- queued | delivered | failed | rejected | duplicate
+    reason        TEXT,
+    raw           TEXT NOT NULL,
+    fhir          TEXT             -- JSON list of FHIR resources
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id    INTEGER NOT NULL REFERENCES messages(id),
+    destination   TEXT NOT NULL,
+    status        TEXT NOT NULL,   -- pending | delivered | failed
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    last_error    TEXT,
+    updated_at    TEXT NOT NULL
+);
+"""
+
+ERROR_STATUSES = ("rejected", "failed")
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class MessageStore:
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # One connection shared by the listener and the delivery worker,
+        # so every access goes through a lock.
+        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.executescript(SCHEMA)
+
+    # -- writes -----------------------------------------------------------
+    def add_message(self, *, raw: str, status: str, control_id: str = "",
+                    sending_app: str = "", message_type: str = "",
+                    reason: str = "", fhir: list | None = None) -> int:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO messages (received_at, control_id, sending_app, message_type,"
+                " status, reason, raw, fhir) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (_now(), control_id, sending_app, message_type, status, reason, raw,
+                 json.dumps(fhir) if fhir is not None else None),
+            )
+            return cur.lastrowid
+
+    def add_deliveries(self, message_id: int, destinations) -> None:
+        with self._lock, self._db:
+            self._db.executemany(
+                "INSERT INTO deliveries (message_id, destination, status, updated_at)"
+                " VALUES (?, ?, 'pending', ?)",
+                [(message_id, d, _now()) for d in destinations],
+            )
+
+    def update_delivery(self, delivery_id: int, status: str, attempts: int,
+                        error: str = "") -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE deliveries SET status = ?, attempts = attempts + ?, last_error = ?,"
+                " updated_at = ? WHERE id = ?",
+                (status, attempts, error or None, _now(), delivery_id),
+            )
+
+    def set_status(self, message_id: int, status: str, reason: str = "") -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE messages SET status = ?, reason = ? WHERE id = ?",
+                             (status, reason or None, message_id))
+
+    def reset_failed_deliveries(self, message_id: int) -> int:
+        """Mark failed deliveries pending again (for resend). Returns how many."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE deliveries SET status = 'pending', updated_at = ?"
+                " WHERE message_id = ? AND status = 'failed'", (_now(), message_id))
+            return cur.rowcount
+
+    # -- reads ------------------------------------------------------------
+    def is_duplicate(self, control_id: str, sending_app: str) -> bool:
+        """Same sender + control ID already accepted before?"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM messages WHERE control_id = ? AND sending_app = ?"
+                " AND status IN ('queued', 'delivered', 'failed') LIMIT 1",
+                (control_id, sending_app)).fetchone()
+        return row is not None
+
+    def get_message(self, message_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM messages WHERE id = ?",
+                                   (message_id,)).fetchone()
+        if row is None:
+            return None
+        msg = dict(row)
+        msg["fhir"] = json.loads(msg["fhir"]) if msg["fhir"] else []
+        msg["deliveries"] = self.deliveries_for(message_id)
+        return msg
+
+    def deliveries_for(self, message_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM deliveries WHERE message_id = ? ORDER BY id",
+                (message_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_messages(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, received_at, control_id, sending_app, message_type, status, reason"
+                " FROM messages ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def error_queue(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, received_at, control_id, message_type, status, reason"
+                " FROM messages WHERE status IN (?, ?) ORDER BY id DESC",
+                ERROR_STATUSES).fetchall()
+        return [dict(r) for r in rows]
+
+    def status_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT status, COUNT(*) AS n FROM messages GROUP BY status").fetchall()
+        return {r["status"]: r["n"] for r in rows}
