@@ -1,0 +1,52 @@
+# Example: the normal configuration plus a real FHIR server as a destination.
+# Run with:  $env:HL7_ENGINE_CONFIG="examples/routes.hapi.yaml"; python -m engine.main
+# Only fictional sample data should ever be sent to a public test server.
+#
+# Interface engine configuration.
+# Mirrors how engines like Cloverleaf are configured: one inbound thread,
+# a set of outbound threads, and routes that map message types to threads.
+
+inbound:
+  name: ehr_adt_lab_in
+  host: 0.0.0.0
+  port: 2575            # 2575 is the IANA-registered port for HL7 over MLLP
+
+outbound:
+  fhir_files:
+    type: file
+    directory: fhir_out
+  mock_ehr_api:
+    type: rest
+    base_url: http://localhost:8081/fhir
+  mock_lab_api:
+    type: rest
+    base_url: http://localhost:8081/fhir
+  hapi_public:
+    type: rest
+    base_url: https://hapi.fhir.org/baseR4
+
+# Tcl filters run on every valid message before routing.
+# Each defines `proc filter_message {msg}` returning CONTINUE or KILL.
+filters:
+  - filters/drop_test_patients.tcl
+
+routes:
+  ADT^A01:
+    transform: adt_to_patient
+    destinations: [fhir_files, mock_ehr_api, hapi_public]
+  ADT^A08:
+    transform: adt_to_patient
+    destinations: [fhir_files, mock_ehr_api, hapi_public]
+  ORU^R01:
+    transform: oru_to_observation
+    destinations: [fhir_files, mock_lab_api, hapi_public]
+
+delivery:
+  retry_delays: [1, 2, 4]   # seconds to wait before each retry (3 retries)
+
+store:
+  path: data/engine-hapi.db
+
+dashboard:
+  host: 127.0.0.1
+  port: 8080
