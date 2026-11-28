@@ -50,7 +50,7 @@ def test_downed_destination_fails_then_resend_succeeds(engine, dests):
     dests["ehr"].down = False                             # the server comes back
     assert engine.resend(1) == "delivered"
     assert len(dests["files"].received) == 1              # files not sent twice
-    assert dests["ehr"].received[0]["id"] == "100001"
+    assert dests["ehr"].received[0]["id"] == "mrn-100001"
     assert engine.store.error_queue() == []
 
 
@@ -90,3 +90,26 @@ def test_rest_destination_puts_each_resource():
     RestDestination("api", "http://fhir.test/fhir", client=client).send(
         [{"resourceType": "Patient", "id": "100001"}])
     assert seen == [("PUT", "http://fhir.test/fhir/Patient/100001")]
+
+
+def test_rejected_by_server_is_not_retried_and_explains_why():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(400, json={"resourceType": "OperationOutcome", "issue": [
+            {"severity": "error", "code": "processing",
+             "diagnostics": "Patient.gender: invalid code 'F'"}]})
+
+    dest = RestDestination("api", "http://fhir.test/fhir",
+                           client=httpx.Client(transport=httpx.MockTransport(handler)))
+    ok, attempts, error = send_with_retries(dest, [{"resourceType": "Patient", "id": "p1"}], [0, 0, 0])
+    assert (ok, attempts) == (False, 1)            # 4xx: one try, no pointless retries
+    assert "invalid code 'F'" in error             # the server's own explanation is kept
+
+
+def test_server_error_is_retried():
+    responses = iter([httpx.Response(503), httpx.Response(200)])
+    dest = RestDestination("api", "http://fhir.test/fhir",
+                           client=httpx.Client(transport=httpx.MockTransport(lambda r: next(responses))))
+    assert send_with_retries(dest, [{"resourceType": "Patient", "id": "p1"}], [0, 0, 0]) == (True, 2, "")

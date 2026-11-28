@@ -4,7 +4,7 @@ import pytest
 
 from engine.parser import parse_message
 from engine.transforms import TRANSFORMS, TransformError
-from engine.transforms.common import hl7_date, hl7_datetime
+from engine.transforms.common import fhir_id, hl7_date, hl7_datetime
 from tests.conftest import load
 
 
@@ -22,7 +22,7 @@ def observations():
 
 def test_patient_identifier(patient):
     assert patient["resourceType"] == "Patient"
-    assert patient["id"] == "100001"
+    assert patient["id"] == "mrn-100001"     # not all digits: FHIR servers refuse those
     assert patient["identifier"][0]["value"] == "100001"
     assert patient["identifier"][0]["type"]["coding"][0]["code"] == "MR"
 
@@ -60,7 +60,7 @@ def test_observation_code_and_subject(observations):
     obs = observations[0]
     assert obs["code"]["coding"][0] == {
         "system": "http://loinc.org", "code": "2345-7", "display": "Glucose"}
-    assert obs["subject"] == {"reference": "Patient/100001"}
+    assert obs["subject"] == {"reference": "Patient/mrn-100001"}
 
 
 def test_observation_value_units_range_status(observations):
@@ -96,3 +96,24 @@ def test_date_helpers():
     assert hl7_datetime("20261127") == "2026-11-27"
     with pytest.raises(TransformError):
         hl7_date("19851399")
+
+
+def test_fhir_id_is_always_valid():
+    assert fhir_id("mrn", "100001") == "mrn-100001"
+    assert fhir_id("mrn", "A 12_34/5") == "mrn-A-12-34-5"      # only letters, digits, - and .
+    assert len(fhir_id("x" * 100)) == 64                       # FHIR's length limit
+    with pytest.raises(TransformError):
+        fhir_id("", "")
+
+
+def test_resources_have_narrative(patient, observations):
+    assert patient["text"]["status"] == "generated"
+    assert patient["text"]["div"] == ('<div xmlns="http://www.w3.org/1999/xhtml">'
+                                      'DOE, JANE A; female; born 1985-04-12; MRN 100001</div>')
+    assert "Glucose: 95 mg/dL (reference range 70-99), final" in observations[0]["text"]["div"]
+
+
+def test_narrative_escapes_html():
+    msg = parse_message("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|X1|P|2.5.1\rPID|1||5^^^DEMO||O<B>RIEN^PAT")
+    div = TRANSFORMS["adt_to_patient"](msg)[0]["text"]["div"]
+    assert "O&lt;B&gt;RIEN" in div and "<B>" not in div
