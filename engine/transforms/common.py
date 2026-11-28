@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import datetime
 
 
@@ -41,6 +43,33 @@ def hl7_datetime(value: str) -> str | None:
     if len(digits) == 8:
         return parsed.date().isoformat()
     return parsed.astimezone().isoformat()
+
+
+def fhir_id(*parts: str) -> str:
+    """Build a valid FHIR resource id from source values.
+
+    FHIR ids may only contain letters, digits, '-' and '.', up to 64 characters.
+    Servers such as HAPI also refuse client-assigned ids that are all digits,
+    so callers add a prefix (e.g. 'mrn-100001' rather than '100001').
+    """
+    raw = "-".join(p for p in parts if p)
+    cleaned = re.sub(r"[^A-Za-z0-9.-]+", "-", raw).strip("-.")
+    if not cleaned:
+        raise TransformError("Cannot build a FHIR id from empty values")
+    return cleaned[:64]
+
+
+def narrative(summary: str) -> dict:
+    """A FHIR narrative: a short human-readable summary of the resource.
+
+    FHIR recommends one in every resource (constraint dom-6) so a person can
+    read it without software that understands the structured data. It must be
+    XHTML in a <div>, so the text is HTML-escaped.
+    """
+    return {
+        "status": "generated",
+        "div": f'<div xmlns="http://www.w3.org/1999/xhtml">{html.escape(summary)}</div>',
+    }
 
 
 def drop_empty(data):

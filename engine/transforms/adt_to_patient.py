@@ -6,7 +6,7 @@ Follows the "ADT to FHIR Patient" mapping table in the interface spec.
 from __future__ import annotations
 
 from engine.parser import HL7Message
-from engine.transforms.common import drop_empty, hl7_date
+from engine.transforms.common import drop_empty, fhir_id, hl7_date, narrative
 
 # HL7 administrative sex (table 0001) -> FHIR administrative gender
 GENDER = {"M": "male", "F": "female", "O": "other", "U": "unknown"}
@@ -16,7 +16,7 @@ def adt_to_patient(msg: HL7Message) -> list[dict]:
     mrn = msg.get("PID-3.1")
     patient = {
         "resourceType": "Patient",
-        "id": mrn,
+        "id": fhir_id("mrn", mrn),       # "mrn-100001": FHIR servers refuse all-digit ids
         "identifier": [{
             "use": "usual",
             "type": {"coding": [{
@@ -40,6 +40,14 @@ def adt_to_patient(msg: HL7Message) -> list[dict]:
             "postalCode": msg.get("PID-11.5"),
         }],
     }
+    name = msg.get("PID-5.1") + ", " + " ".join(
+        p for p in (msg.get("PID-5.2"), msg.get("PID-5.3")) if p)
+    details = [name.strip(", "), patient["gender"]]
+    if patient["birthDate"]:
+        details.append(f"born {patient['birthDate']}")
+    details.append(f"MRN {mrn}")
+    patient["text"] = narrative("; ".join(details))
+
     phone = msg.get("PID-13")
     if phone:   # a phone entry without a number is invalid FHIR
         patient["telecom"] = [{"system": "phone", "value": phone}]

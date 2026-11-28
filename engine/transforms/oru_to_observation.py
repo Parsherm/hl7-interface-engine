@@ -6,7 +6,13 @@ Follows the "ORU to FHIR Observation" mapping table in the interface spec.
 from __future__ import annotations
 
 from engine.parser import HL7Message
-from engine.transforms.common import TransformError, drop_empty, hl7_datetime
+from engine.transforms.common import (
+    TransformError,
+    drop_empty,
+    fhir_id,
+    hl7_datetime,
+    narrative,
+)
 
 # HL7 observation result status (table 0085) -> FHIR Observation.status
 STATUS = {"F": "final", "P": "preliminary", "C": "corrected", "X": "cancelled"}
@@ -37,7 +43,7 @@ def oru_to_observation(msg: HL7Message) -> list[dict]:
 
         obs = {
             "resourceType": "Observation",
-            "id": f"{msg.control_id}-{set_id}",
+            "id": fhir_id(msg.control_id, set_id),
             "status": STATUS.get(get("OBX-11"), "unknown"),
             "category": [{"coding": [{
                 "system": "http://terminology.hl7.org/CodeSystem/observation-category",
@@ -51,7 +57,7 @@ def oru_to_observation(msg: HL7Message) -> list[dict]:
                 }],
                 "text": get("OBX-3.2"),
             },
-            "subject": {"reference": f"Patient/{mrn}"},
+            "subject": {"reference": f"Patient/{fhir_id('mrn', mrn)}"},
             "effectiveDateTime": hl7_datetime(get("OBX-14") or msg.get("OBR-7")),
             "referenceRange": [{"text": get("OBX-7")}],
         }
@@ -64,5 +70,10 @@ def oru_to_observation(msg: HL7Message) -> list[dict]:
             }
         else:
             obs["valueString"] = raw_value
+
+        summary = f"{get('OBX-3.2') or get('OBX-3.1')}: {raw_value} {units}".strip()
+        if get("OBX-7"):
+            summary += f" (reference range {get('OBX-7')})"
+        obs["text"] = narrative(f"{summary}, {obs['status']}")
         observations.append(drop_empty(obs))
     return observations
