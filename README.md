@@ -21,6 +21,7 @@ file and REST destinations with retries, an error queue and a monitoring dashboa
 - **Store and forward:** every message is saved to SQLite before it is acknowledged; a background worker delivers it, so a slow or broken destination never blocks the sender.
 - **Outbound threads:** a file writer and a FHIR REST client (`PUT`, so resends are safe), each retried with backoff (1, 2, 4 s).
 - **Error queue and resend:** rejected and failed messages are kept with their reason; resend retries only the destinations that failed.
+- **Spec validation:** every resource the engine produces validates against the FHIR R4 specification on the public HAPI reference server, with 0 errors (`tools/validate_fhir.py`).
 - **Monitoring dashboard:** live thread status, message log, HL7 beside FHIR with field addresses on hover (`PID-5`), and one-click resend.
 
 ## Architecture
@@ -90,7 +91,7 @@ macOS installers) or, if that is missing, the `tclsh` command.
 
 | HL7 | Meaning | FHIR Patient | Rule |
 | --- | --- | --- | --- |
-| PID-3.1 | MRN | `id`, `identifier[0].value` | Required |
+| PID-3.1 | MRN | `id` as `mrn-<MRN>`, `identifier[0].value` | Required |
 | PID-5.1 / PID-5.2 / PID-5.3 | Last / first / middle name | `name[0].family` / `given` | Last name required |
 | PID-7 | Date of birth | `birthDate` | YYYYMMDD to YYYY-MM-DD |
 | PID-8 | Sex | `gender` | M male, F female, O other, else unknown |
@@ -101,7 +102,7 @@ macOS installers) or, if that is missing, the `tclsh` command.
 
 | HL7 | Meaning | FHIR Observation | Rule |
 | --- | --- | --- | --- |
-| PID-3.1 | MRN | `subject.reference` | `Patient/<MRN>` |
+| PID-3.1 | MRN | `subject.reference` | `Patient/mrn-<MRN>` |
 | OBX-3 | Test code and name | `code.coding[0]` | LN maps to `http://loinc.org` |
 | OBX-5 | Result | `valueQuantity.value` or `valueString` | Number when OBX-2 is NM; non-numeric NM is rejected |
 | OBX-6 | Units | `valueQuantity.unit` | |
@@ -119,6 +120,7 @@ macOS installers) or, if that is missing, the `tclsh` command.
 | Test patient (Tcl filter returns KILL) | AA | Stored as `filtered`, not delivered |
 | Same sender and control ID seen before | AA | Stored as `duplicate`, not delivered |
 | Destination down after 4 attempts | (already AA) | `failed`; resend from the dashboard |
+| Destination rejects the data (HTTP 4xx) | (already AA) | `failed` after 1 attempt, with the server's explanation |
 
 ## Design decisions
 
@@ -126,6 +128,8 @@ macOS installers) or, if that is missing, the `tclsh` command.
 - **Transform before the ACK.** Data problems (a bad date, a non-numeric result) are caught while the sender is still connected and come back as AE, where they can be fixed. Only temporary problems happen after the ACK, and those are retried.
 - **Per-destination delivery state.** Each destination succeeds or fails on its own, and resend retries only the failed ones, so nothing is written twice.
 - **FHIR `PUT` with stable IDs.** Sending the same resource twice updates one record instead of creating two, which makes resends and duplicates harmless.
+- **Retry only what retrying can fix.** Connection failures and server errors (5xx) are retried with backoff. A 4xx response means the server understood the data and refused it, so the engine stops after one attempt and records the server's explanation from its OperationOutcome.
+- **Resource ids built for real servers.** Patient ids are `mrn-<MRN>`, not the bare MRN: FHIR ids allow only letters, digits, `-` and `.`, and servers such as HAPI refuse client-assigned ids made only of digits. Validating against a real server is what surfaced this.
 - **Configuration over code.** Routes, destinations, retries and filters live in `routes.yaml`; the router rejects typos at startup.
 - **A hand-written parser.** Writing the HL7 parser (instead of importing one) made the format's details explicit, such as MSH numbering being shifted by one because MSH-1 is the field separator itself.
 
@@ -146,10 +150,42 @@ engine/
   dashboard/           monitoring web app
 filters/               Tcl filter procs
 samples/               fictional HL7 messages, valid and invalid
-tools/                 message sender and mock FHIR server
+tools/                 message sender, mock FHIR server, FHIR validator
+examples/              configuration that also delivers to a real FHIR server
 tests/                 parser, MLLP, ACKs, transforms, delivery, filters, dashboard
 docker/                configuration used by Docker Compose
 ```
+
+## Validating against the FHIR specification
+
+```bash
+python tools/validate_fhir.py              # uses the public HAPI R4 test server
+python tools/validate_fhir.py --warnings   # also list warnings
+```
+
+The tool transforms every valid sample the way the engine does and sends each resource to the
+server's `$validate` operation, which checks it against the FHIR R4 specification and returns any
+problems. To deliver to a real FHIR server as well as the mock, start the engine with the example
+configuration:
+
+```bash
+HL7_ENGINE_CONFIG=examples/routes.hapi.yaml python -m engine.main          # macOS/Linux
+$env:HL7_ENGINE_CONFIG="examples/routes.hapi.yaml"; python -m engine.main  # Windows PowerShell
+```
+
+Only fictional sample data is ever sent to the public test server.
+
+**Result (HAPI FHIR R4 test server, November 2026):** all 5 resources valid, 0 errors. Patients have
+no warnings. Each Observation has two expected warnings: the public server does not load the LOINC
+code system, so it cannot confirm the test codes, and the sample messages carry no performer.
+
+Validation also caught two real issues that the mock server had accepted:
+
+- **All-digit ids.** HAPI refuses client-assigned ids made only of digits, so `Patient/100001`
+  became `Patient/mrn-100001`.
+- **Unresolved references.** An Observation for a patient the server had never seen failed with
+  "Unable to resolve resource". Delivering the ADT before the ORU fixed it, which is why
+  registration feeds must reach a system before results for that patient.
 
 ## Tests
 
@@ -167,3 +203,4 @@ dashboard API. GitHub Actions runs them on every push.
 - TLS for MLLP and authentication for the dashboard
 - Configurable ACK timing (accept on receipt vs. after delivery)
 - Message search by patient MRN and date range
+- Map the responsible observer (OBX-16) to `Observation.performer`
