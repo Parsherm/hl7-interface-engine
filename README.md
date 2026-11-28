@@ -130,6 +130,7 @@ macOS installers) or, if that is missing, the `tclsh` command.
 - **FHIR `PUT` with stable IDs.** Sending the same resource twice updates one record instead of creating two, which makes resends and duplicates harmless.
 - **Retry only what retrying can fix.** Connection failures and server errors (5xx) are retried with backoff. A 4xx response means the server understood the data and refused it, so the engine stops after one attempt and records the server's explanation from its OperationOutcome.
 - **Resource ids built for real servers.** Patient ids are `mrn-<MRN>`, not the bare MRN: FHIR ids allow only letters, digits, `-` and `.`, and servers such as HAPI refuse client-assigned ids made only of digits. Validating against a real server is what surfaced this.
+- **Durability over speed by default.** The store waits for the disk on every commit, because an ACK promises the message is safe. The faster mode is a documented opt-in.
 - **Configuration over code.** Routes, destinations, retries and filters live in `routes.yaml`; the router rejects typos at startup.
 - **A hand-written parser.** Writing the HL7 parser (instead of importing one) made the format's details explicit, such as MSH numbering being shifted by one because MSH-1 is the field separator itself.
 
@@ -150,7 +151,7 @@ engine/
   dashboard/           monitoring web app
 filters/               Tcl filter procs
 samples/               fictional HL7 messages, valid and invalid
-tools/                 message sender, mock FHIR server, FHIR validator
+tools/                 message sender, mock FHIR server, FHIR validator, load test
 examples/              configuration that also delivers to a real FHIR server
 tests/                 parser, MLLP, ACKs, transforms, delivery, filters, dashboard
 docker/                configuration used by Docker Compose
@@ -187,6 +188,53 @@ Validation also caught two real issues that the mock server had accepted:
   "Unable to resolve resource". Delivering the ADT before the ORU fixed it, which is why
   registration feeds must reach a system before results for that patient.
 
+## Performance
+
+```bash
+python tools/benchmark.py -n 2000 -c 4     # engine and mock receiver must be running
+```
+
+The load test sends 2,000 unique messages (alternating ADT^A01 and ORU^R01) over 4 concurrent MLLP
+connections, each waiting for its ACK before sending the next, as real senders do. Measured on a
+Windows desktop with the engine and mock receiver on the same machine and `durability: full`:
+
+| Measure | Result |
+| --- | --- |
+| Ingest (receive, validate, filter, transform, store, ACK) | **605 messages/s** |
+| ACK latency | p50 6.3 ms, p95 9.6 ms, p99 11.4 ms |
+| End-to-end delivery (file + REST, every message) | 94 messages/s |
+| Messages lost or failed | 0 |
+
+ACKs stay fast while delivery runs behind, which is the point of store and forward: senders never
+wait on slow destinations.
+
+### What the load test found
+
+The first run managed 51 messages/s with 78 ms ACKs. Timing each step showed parsing and
+transforming took 0.08 ms per message, while saving to SQLite took 10.5 ms: almost all of it
+waiting for the disk to confirm each write (fsync). The fixes, all keeping full durability:
+
+- **One transaction per message** instead of two on intake and three on delivery, so fewer disk syncs. A message can no longer exist without its delivery rows.
+- **WAL journal mode**, which appends changes to a log instead of rewriting the database.
+- **Indexes** on the duplicate check and the error queue. The duplicate check had been scanning every message ever received, so it would have slowed the engine down a little more every day.
+
+On the same machine (a Linux VM), ingest went from 51 to 223 messages/s and end-to-end delivery
+from 24 to 174 messages/s.
+
+`durability: normal` in `routes.yaml` is far faster, but a power cut could then lose messages that
+were already ACKed, so it is off by default.
+
+The load test also exposed a bug: messages that were ACKed but still queued when the engine
+stopped were never delivered. The engine now re-queues them on startup, oldest first, and a test
+kills the engine mid-load to prove nothing is lost. Combined with idempotent `PUT`, delivery is
+at-least-once: nothing is lost, and a rare repeat after a crash is harmless.
+
+### Next step for scale
+
+Delivery runs in one worker that serves every destination in turn. Giving each outbound thread its
+own worker and queue, as Cloverleaf does, would let destinations deliver in parallel while each
+keeps its own message order.
+
 ## Tests
 
 ```bash
@@ -202,5 +250,6 @@ dashboard API. GitHub Actions runs them on every push.
 - More message types (ADT^A03 discharge, SIU scheduling) and HL7 repetitions beyond the first
 - TLS for MLLP and authentication for the dashboard
 - Configurable ACK timing (accept on receipt vs. after delivery)
+- One worker per outbound thread, so destinations deliver in parallel
 - Message search by patient MRN and date range
 - Map the responsible observer (OBX-16) to `Observation.performer`
