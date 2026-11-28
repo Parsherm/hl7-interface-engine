@@ -37,6 +37,9 @@ delivery:
 
 store:
   path: data/engine.db
+  # full: an ACKed message survives a power cut (the store-and-forward promise).
+  # normal: much faster, but a power cut can lose the last few ACKed messages.
+  durability: full
 
 dashboard:
   host: 0.0.0.0

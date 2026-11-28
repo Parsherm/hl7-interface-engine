@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS deliveries (
     last_error    TEXT,
     updated_at    TEXT NOT NULL
 );
+-- Indexes: without them, each lookup scans the whole table and gets slower
+-- as messages pile up (the duplicate check runs for every message).
+CREATE INDEX IF NOT EXISTS ix_messages_sender_control ON messages(sending_app, control_id);
+CREATE INDEX IF NOT EXISTS ix_messages_status ON messages(status);
+CREATE INDEX IF NOT EXISTS ix_deliveries_message ON deliveries(message_id);
 """
 
 ERROR_STATUSES = ("rejected", "failed")
@@ -48,8 +53,20 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+DURABILITY = {
+    # Every commit waits for the disk to confirm. An ACKed message survives a
+    # power cut. This is the promise store-and-forward makes, so it is the default.
+    "full": "FULL",
+    # Commits return before the disk confirms: far faster, but a power cut or
+    # OS crash can lose the last few messages even though they were ACKed.
+    "normal": "NORMAL",
+}
+
+
 class MessageStore:
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", durability: str = "full") -> None:
+        if durability not in DURABILITY:
+            raise ValueError(f"durability must be one of {sorted(DURABILITY)}")
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # One connection shared by the listener and the delivery worker,
@@ -58,12 +75,23 @@ class MessageStore:
         self._db.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock:
+            if path != ":memory:":
+                # Write-ahead log: changes are appended to a log file instead of
+                # rewriting the database, so each commit needs fewer disk syncs.
+                self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute(f"PRAGMA synchronous={DURABILITY[durability]}")
             self._db.executescript(SCHEMA)
 
     # -- writes -----------------------------------------------------------
     def add_message(self, *, raw: str, status: str, control_id: str = "",
                     sending_app: str = "", message_type: str = "",
-                    reason: str = "", fhir: list | None = None) -> int:
+                    reason: str = "", fhir: list | None = None,
+                    destinations=()) -> int:
+        """Save a message, and its pending deliveries, in ONE transaction.
+
+        One commit instead of two halves the disk syncs, and a crash can never
+        leave a queued message without its delivery rows.
+        """
         with self._lock, self._db:
             cur = self._db.execute(
                 "INSERT INTO messages (received_at, control_id, sending_app, message_type,"
@@ -71,6 +99,12 @@ class MessageStore:
                 (_now(), control_id, sending_app, message_type, status, reason, raw,
                  json.dumps(fhir) if fhir is not None else None),
             )
+            if destinations:
+                self._db.executemany(
+                    "INSERT INTO deliveries (message_id, destination, status, updated_at)"
+                    " VALUES (?, ?, 'pending', ?)",
+                    [(cur.lastrowid, d, _now()) for d in destinations],
+                )
             return cur.lastrowid
 
     def add_deliveries(self, message_id: int, destinations) -> None:
@@ -89,6 +123,29 @@ class MessageStore:
                 " updated_at = ? WHERE id = ?",
                 (status, attempts, error or None, _now(), delivery_id),
             )
+
+    def record_delivery(self, message_id: int, results: list[tuple[int, str, int, str]],
+                        status: str, reason: str = "") -> None:
+        """Save every destination's result and the message's new status in ONE commit.
+
+        results: (delivery_id, status, attempts, error) for each destination tried.
+        """
+        now = _now()
+        with self._lock, self._db:
+            self._db.executemany(
+                "UPDATE deliveries SET status = ?, attempts = attempts + ?, last_error = ?,"
+                " updated_at = ? WHERE id = ?",
+                [(st, attempts, error or None, now, did) for did, st, attempts, error in results],
+            )
+            self._db.execute("UPDATE messages SET status = ?, reason = ? WHERE id = ?",
+                             (status, reason or None, message_id))
+
+    def queued_message_ids(self) -> list[int]:
+        """Messages accepted (ACKed) but not yet delivered, oldest first."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id FROM messages WHERE status = 'queued' ORDER BY id").fetchall()
+        return [r["id"] for r in rows]
 
     def set_status(self, message_id: int, status: str, reason: str = "") -> None:
         with self._lock, self._db:
