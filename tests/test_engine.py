@@ -113,3 +113,23 @@ def test_server_error_is_retried():
     dest = RestDestination("api", "http://fhir.test/fhir",
                            client=httpx.Client(transport=httpx.MockTransport(lambda r: next(responses))))
     assert send_with_retries(dest, [{"resourceType": "Patient", "id": "p1"}], [0, 0, 0]) == (True, 2, "")
+
+
+def test_queued_messages_are_recovered_after_restart(tmp_path, dests):
+    from engine.engine import InterfaceEngine
+    from engine.store import MessageStore
+    from tests.conftest import TEST_CONFIG
+
+    db = tmp_path / "engine.db"
+    first = InterfaceEngine(TEST_CONFIG, store=MessageStore(db), destinations=dests)
+    first.handle_message(load("ADT_A01.hl7"))        # ACKed, but the worker never ran:
+    first.handle_message(load("ORU_R01.hl7"))        # the engine "crashed" here
+    assert dests["ehr"].received == []
+
+    second = InterfaceEngine(TEST_CONFIG, store=MessageStore(db), destinations=dests)
+    second.start()
+    second.wait_until_idle()
+    second.stop()
+    assert second.store.status_counts() == {"delivered": 2}
+    assert dests["ehr"].received[0]["resourceType"] == "Patient"     # order kept
+    assert len(dests["lab"].received) == 2

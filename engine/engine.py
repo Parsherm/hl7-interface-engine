@@ -36,7 +36,9 @@ _STOP = object()
 class InterfaceEngine:
     def __init__(self, config: dict, store: MessageStore | None = None,
                  destinations: dict | None = None, filters: list | None = None) -> None:
-        self.store = store or MessageStore(config.get("store", {}).get("path", ":memory:"))
+        store_cfg = config.get("store", {})
+        self.store = store or MessageStore(store_cfg.get("path", ":memory:"),
+                                           store_cfg.get("durability", "full"))
         self.destinations = destinations or build_destinations(config["outbound"])
         self.retry_delays = config.get("delivery", {}).get("retry_delays", [1, 2, 4])
         self.router = Router(config["routes"], set(self.destinations), set(TRANSFORMS))
@@ -80,8 +82,8 @@ class InterfaceEngine:
             log.info("Duplicate %s ignored", msg.control_id)
             return build_ack("AA", msg)
 
-        message_id = self.store.add_message(**info, status="queued", fhir=resources)
-        self.store.add_deliveries(message_id, route.destinations)
+        message_id = self.store.add_message(**info, status="queued", fhir=resources,
+                                            destinations=route.destinations)
         self._queue.put(message_id)
         log.info("Accepted %s %s -> %s", msg.message_type, msg.control_id,
                  ", ".join(route.destinations))
@@ -91,21 +93,24 @@ class InterfaceEngine:
     def deliver(self, message_id: int) -> str:
         """Deliver a message to every pending destination. Returns its new status."""
         message = self.store.get_message(message_id)
-        failures = []
+        failures, results, still_open = [], [], False
         for delivery in message["deliveries"]:
-            if delivery["status"] != "pending":
+            if delivery["status"] == "delivered":
+                continue
+            if delivery["status"] != "pending":       # failed earlier and not reset
+                still_open = True
                 continue
             dest = self.destinations[delivery["destination"]]
             ok, attempts, error = send_with_retries(dest, message["fhir"], self.retry_delays)
-            self.store.update_delivery(delivery["id"], "delivered" if ok else "failed",
-                                       attempts, error)
+            results.append((delivery["id"], "delivered" if ok else "failed", attempts, error))
             if not ok:
                 failures.append(f"{dest.name}: {error}")
 
-        remaining = [d for d in self.store.deliveries_for(message_id)
-                     if d["status"] != "delivered"]
-        status = "failed" if remaining else "delivered"
-        self.store.set_status(message_id, status, "; ".join(failures))
+        status = "failed" if failures or still_open else "delivered"
+        # One commit for all destinations. If the engine dies before this line,
+        # the message is still 'queued' and is delivered again after restart
+        # (at-least-once delivery); FHIR PUT makes the repeat harmless.
+        self.store.record_delivery(message_id, results, status, "; ".join(failures))
         log.log(logging.WARNING if failures else logging.INFO,
                 "Message %s %s", message_id, status)
         return status
@@ -119,6 +124,13 @@ class InterfaceEngine:
 
     # -- background worker -------------------------------------------------
     def start(self) -> None:
+        # Recovery: anything ACKed but not delivered before a shutdown or crash
+        # goes back on the queue, oldest first, so delivery order is kept.
+        pending = self.store.queued_message_ids()
+        for message_id in pending:
+            self._queue.put(message_id)
+        if pending:
+            log.info("Recovered %d queued message(s) from the store", len(pending))
         self._worker = threading.Thread(target=self._run_worker, name="delivery", daemon=True)
         self._worker.start()
 
