@@ -22,7 +22,27 @@ log = logging.getLogger(__name__)
 
 
 class DeliveryError(Exception):
-    """A destination refused the data or could not be reached."""
+    """A destination refused the data or could not be reached.
+
+    `permanent` marks errors that retrying cannot fix: the server understood
+    the request and said no (HTTP 4xx, e.g. invalid FHIR). Connection
+    failures and server errors (5xx) are temporary and worth retrying.
+    """
+
+    def __init__(self, message: str, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
+
+
+def _server_explanation(resp: httpx.Response) -> str:
+    """FHIR servers explain errors in an OperationOutcome; pull out its text."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return resp.text[:200]
+    issues = body.get("issue", []) if isinstance(body, dict) else []
+    texts = [i.get("diagnostics") or i.get("details", {}).get("text", "") for i in issues]
+    return "; ".join(t for t in texts if t)[:300]
 
 
 class FileDestination:
@@ -57,7 +77,10 @@ class RestDestination:
             except httpx.HTTPError as exc:
                 raise DeliveryError(f"Cannot reach {url}: {exc.__class__.__name__}") from exc
             if resp.status_code >= 300:
-                raise DeliveryError(f"{url} returned HTTP {resp.status_code}")
+                detail = _server_explanation(resp)
+                raise DeliveryError(
+                    f"{url} returned HTTP {resp.status_code}" + (f": {detail}" if detail else ""),
+                    permanent=400 <= resp.status_code < 500)
 
 
 def build_destinations(outbound_config: dict) -> dict:
@@ -86,4 +109,6 @@ def send_with_retries(dest, resources: list[dict], delays: list[float]) -> tuple
         except DeliveryError as exc:
             error = str(exc)
             log.warning("%s: attempt %d failed: %s", dest.name, attempts, error)
+            if exc.permanent:          # the server rejected the data: retrying won't help
+                break
     return False, attempts, error
